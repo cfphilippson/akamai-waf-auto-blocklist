@@ -1,0 +1,4 @@
+# CIDRs que nunca serao bloqueados (um por linha; comentarios com #).
+# Inclua os IPs de saida da empresa, parceiros e monitores conhecidos.
+# 203.0.113.0/24   # exemplo: egress corporativo
+# 198.51.100.10/32 # exemplo: monitor de disponibilidade

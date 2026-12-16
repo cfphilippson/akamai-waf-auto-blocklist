@@ -1,0 +1,10 @@
+[Unit]
+Description=Akamai WAF auto-blocklist - fila SIEM -> Akamai client list
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/autoblock/autoblock.py
+EnvironmentFile=/opt/autoblock/autoblock.env
+TimeoutStartSec=120

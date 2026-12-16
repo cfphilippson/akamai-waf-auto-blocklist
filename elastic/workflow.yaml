@@ -1,0 +1,28 @@
+name: "Autoblock Akamai (fila)"
+description: "Grava pedidos de bloqueio na fila soc-autoblock-queue a partir de alertas de alta confianca. O orquestrador consome a fila e adiciona o IP na client list de autoblock do Akamai."
+enabled: true
+tags: ["autoblock", "akamai", "soar"]
+triggers:
+  - type: alert
+steps:
+  - name: enfileirar_bloqueios
+    type: foreach
+    foreach: "{{ event.alerts }}"
+    steps:
+      - name: grava_pedido
+        type: elasticsearch.index
+        if: "foreach.item.source.ip : *"
+        on-failure:
+          continue: true
+        with:
+          index: soc-autoblock-queue
+          # ID do documento = ID do alerta; op_type create impede pedido duplicado
+          id: "{{ foreach.item._id }}"
+          op_type: create
+          refresh: wait_for
+          document:
+            "@timestamp": "{{ foreach.item['@timestamp'] }}"
+            ip: "{{ foreach.item.source.ip }}"
+            regra: "{{ event.rule.name }}"
+            alerta_id: "{{ foreach.item._id }}"
+            status: "pendente"

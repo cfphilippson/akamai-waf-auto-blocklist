@@ -1,0 +1,8 @@
+.edgerc
+*.edgerc
+.es_api_key
+autoblock.env
+allowlist.txt
+*.log
+__pycache__/
+venv/

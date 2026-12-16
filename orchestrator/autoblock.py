@@ -1,0 +1,225 @@
+#!/opt/autoblock/venv/bin/python
+"""
+akamai-waf-auto-blocklist - orquestrador
+
+Le pedidos pendentes na fila do Elasticsearch, adiciona os IPs em uma client list
+do Akamai (API Client Lists, autenticacao EdgeGrid) com expiracao, ativa a lista
+nas redes configuradas e atualiza o status de cada pedido.
+
+Execucao: systemd timer a cada 1 minuto (ver ../systemd).
+Configuracao: variaveis de ambiente ou arquivo /opt/autoblock/autoblock.env
+(ver config.example.env).
+"""
+import datetime
+import fcntl
+import ipaddress
+import json
+import logging
+import os
+import sys
+
+import requests
+from akamai.edgegrid import EdgeGridAuth, EdgeRc
+
+
+def _load_env_file(path):
+    """Carrega KEY=VALUE de um arquivo, sem sobrescrever variaveis ja definidas."""
+    if not os.path.exists(path):
+        return
+    for linha in open(path):
+        linha = linha.strip()
+        if not linha or linha.startswith("#") or "=" not in linha:
+            continue
+        k, v = linha.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+BASE_DIR = os.environ.get("AUTOBLOCK_BASE_DIR", "/opt/autoblock")
+_load_env_file(os.path.join(BASE_DIR, "autoblock.env"))
+
+# ---------------- Configuracao ----------------
+ES_URL = os.environ["AUTOBLOCK_ES_URL"]                      # https://<deployment>.es.<region>.<cloud>.elastic-cloud.com:443
+ES_INDEX = os.environ.get("AUTOBLOCK_ES_INDEX", "soc-autoblock-queue")
+ES_KEY_FILE = os.environ.get("AUTOBLOCK_ES_KEY_FILE", os.path.join(BASE_DIR, ".es_api_key"))
+EDGERC = os.environ.get("AUTOBLOCK_EDGERC", os.path.join(BASE_DIR, ".edgerc"))
+EDGERC_SECTION = os.environ.get("AUTOBLOCK_EDGERC_SECTION", "default")
+LIST_ID = os.environ["AUTOBLOCK_LIST_ID"]                    # ex.: 123456_AUTOBLOCK
+EXPIRA_DIAS = int(os.environ.get("AUTOBLOCK_EXPIRA_DIAS", "7"))
+REDES = [r.strip().upper() for r in os.environ.get("AUTOBLOCK_REDES", "STAGING").split(",") if r.strip()]
+ALLOWLIST_FILE = os.environ.get("AUTOBLOCK_ALLOWLIST", os.path.join(BASE_DIR, "allowlist.txt"))
+LOG_FILE = os.environ.get("AUTOBLOCK_LOG", "/var/log/autoblock.log")
+LOCK_FILE = os.environ.get("AUTOBLOCK_LOCK", "/run/autoblock.lock")
+LOTE = int(os.environ.get("AUTOBLOCK_LOTE", "50"))
+TAGS = [t.strip() for t in os.environ.get("AUTOBLOCK_TAGS", "autoblock,siem").split(",") if t.strip()]
+# ----------------------------------------------
+
+logging.basicConfig(filename=LOG_FILE, level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("autoblock")
+
+
+def agora():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def es_session():
+    key = open(ES_KEY_FILE).read().strip()
+    s = requests.Session()
+    s.headers.update({"Authorization": f"ApiKey {key}", "Content-Type": "application/json"})
+    return s
+
+
+def akamai_session():
+    rc = EdgeRc(EDGERC)
+    s = requests.Session()
+    s.auth = EdgeGridAuth.from_edgerc(rc, EDGERC_SECTION)
+    return s, "https://" + rc.get(EDGERC_SECTION, "host")
+
+
+def carregar_allowlist():
+    redes = []
+    if os.path.exists(ALLOWLIST_FILE):
+        for linha in open(ALLOWLIST_FILE):
+            linha = linha.split("#")[0].strip()
+            if linha:
+                redes.append(ipaddress.ip_network(linha, strict=False))
+    return redes
+
+
+def motivo_recusa(ip_txt, allowlist):
+    try:
+        ip = ipaddress.ip_address(ip_txt)
+    except ValueError:
+        return "IP invalido"
+    if not ip.is_global:
+        return "IP nao publico (privado, reservado ou loopback)"
+    for rede in allowlist:
+        if ip in rede:
+            return f"IP na allowlist ({rede})"
+    return None
+
+
+def pendentes(es):
+    q = {
+        "size": LOTE,
+        "seq_no_primary_term": True,
+        "sort": [{"@timestamp": "asc"}],
+        "query": {"term": {"status": "pendente"}},
+    }
+    r = es.post(f"{ES_URL}/{ES_INDEX}/_search", data=json.dumps(q), timeout=30)
+    r.raise_for_status()
+    return r.json()["hits"]["hits"]
+
+
+def atualizar(es, hit, campos):
+    """Atualizacao otimista (if_seq_no) para nunca processar o mesmo pedido duas vezes."""
+    url = (f"{ES_URL}/{ES_INDEX}/_update/{hit['_id']}"
+           f"?if_seq_no={hit['_seq_no']}&if_primary_term={hit['_primary_term']}&refresh=true")
+    r = es.post(url, data=json.dumps({"doc": campos}), timeout=30)
+    if r.status_code == 409:
+        log.warning("pedido %s alterado por outro processo; ignorado", hit["_id"])
+        return
+    r.raise_for_status()
+
+
+def itens_atuais(ak, base):
+    r = ak.get(f"{base}/client-list/v1/lists/{LIST_ID}/items", timeout=30)
+    r.raise_for_status()
+    j = r.json()
+    itens = j if isinstance(j, list) else j.get("content", j.get("items", []))
+    return {i.get("value") for i in itens}
+
+
+def adicionar(ak, base, ips, expira):
+    corpo = {"append": [
+        {"value": ip, "description": desc, "expirationDate": iso(expira), "tags": TAGS}
+        for ip, desc in ips
+    ]}
+    r = ak.post(f"{base}/client-list/v1/lists/{LIST_ID}/items", json=corpo, timeout=60)
+    if r.status_code >= 300:
+        raise RuntimeError(f"append HTTP {r.status_code}: {r.text[:300]}")
+
+
+def ativar(ak, base):
+    """Ativa a lista nas redes configuradas quando ha versao nova e nenhuma ativacao em andamento."""
+    info = ak.get(f"{base}/client-list/v1/lists/{LIST_ID}", timeout=30).json()
+    versao = info.get("version")
+    ids = []
+    for rede in REDES:
+        pref = "staging" if rede == "STAGING" else "production"
+        ativa = info.get(f"{pref}ActiveVersion")
+        status = str(info.get(f"{pref}ActivationStatus", ""))
+        if "PENDING" in status:
+            log.info("ativacao %s ja em andamento; nova tentativa no proximo ciclo", rede)
+            continue
+        if ativa == versao and status == "ACTIVE":
+            continue
+        r = ak.post(f"{base}/client-list/v1/lists/{LIST_ID}/activations", json={
+            "action": "ACTIVATE", "network": rede,
+            "comments": "Autoblock SIEM", "notificationRecipients": []}, timeout=60)
+        if r.status_code >= 300:
+            raise RuntimeError(f"ativacao {rede} HTTP {r.status_code}: {r.text[:300]}")
+        ids.append(f"{rede}:{r.json().get('activationId')}")
+        log.info("ativacao %s enviada (versao %s)", rede, versao)
+    return ",".join(ids)
+
+
+def main():
+    lock = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+
+    es = es_session()
+    ak, base = akamai_session()
+    allowlist = carregar_allowlist()
+
+    hits = pendentes(es)
+    if not hits:
+        ativar(ak, base)  # garante a ativacao de alteracoes que ficaram pendentes
+        return 0
+
+    expira = agora() + datetime.timedelta(days=EXPIRA_DIAS)
+    existentes = itens_atuais(ak, base)
+    novos, aceitos = {}, []
+
+    for h in hits:
+        src = h["_source"]
+        ip = str(src.get("ip", "")).strip()
+        recusa = motivo_recusa(ip, allowlist)
+        if recusa:
+            atualizar(es, h, {"status": "recusado", "erro": recusa, "processado_em": iso(agora())})
+            log.warning("pedido %s recusado: %s (%s)", h["_id"], ip, recusa)
+            continue
+        if ip not in existentes and ip not in novos:
+            novos[ip] = f"{src.get('regra', 'SIEM')} | alerta {src.get('alerta_id', '-')}"[:250]
+        aceitos.append((h, ip))
+
+    try:
+        if novos:
+            adicionar(ak, base, list(novos.items()), expira)
+            log.info("IPs adicionados: %s", ", ".join(novos))
+        ativacao = ativar(ak, base)
+        for h, _ip in aceitos:
+            atualizar(es, h, {
+                "status": "bloqueado", "lista_id": LIST_ID, "expira_em": iso(expira),
+                "ativacao_id": ativacao, "processado_em": iso(agora())})
+    except Exception as e:  # noqa: BLE001
+        log.error("falha no lote: %s", e)
+        for h, _ip in aceitos:
+            atualizar(es, h, {"status": "erro", "erro": str(e)[:500], "processado_em": iso(agora())})
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001
+        log.exception("erro inesperado: %s", e)
+        sys.exit(2)
