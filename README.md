@@ -114,3 +114,7 @@ Comece com poucas regras e amplie depois de algumas semanas sem falso positivo.
 - [Elastic Security Labs — Agentic offensive frameworks detection (ARTEX)](https://www.elastic.co/security-labs/threat-command/agentic-offensive-frameworks-detection-artex)
 - [Akamai Client Lists API](https://techdocs.akamai.com/client-lists/reference/api)
 - [Elastic Workflows](https://www.elastic.co/docs/explore-analyze/workflows)
+
+## Licença
+
+[MIT](LICENSE)
