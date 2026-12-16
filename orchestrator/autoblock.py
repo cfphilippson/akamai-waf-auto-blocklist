@@ -6,7 +6,9 @@ Le pedidos pendentes na fila do Elasticsearch, adiciona os IPs em uma client lis
 do Akamai (API Client Lists, autenticacao EdgeGrid) com expiracao, ativa a lista
 nas redes configuradas e atualiza o status de cada pedido.
 
-Execucao: systemd timer a cada 1 minuto (ver ../systemd).
+Execucao: systemd timer a cada 1 minuto (ver ../systemd). Suporta ativo-ativo:
+cada pedido e reivindicado (pendente -> processando) com if_seq_no antes de
+chamar a API, entao so um no processa cada pedido.
 Configuracao: variaveis de ambiente ou arquivo /opt/autoblock/autoblock.env
 (ver config.example.env).
 """
@@ -16,6 +18,7 @@ import ipaddress
 import json
 import logging
 import os
+import socket
 import sys
 
 import requests
@@ -50,6 +53,9 @@ ALLOWLIST_FILE = os.environ.get("AUTOBLOCK_ALLOWLIST", os.path.join(BASE_DIR, "a
 LOG_FILE = os.environ.get("AUTOBLOCK_LOG", "/var/log/autoblock.log")
 LOCK_FILE = os.environ.get("AUTOBLOCK_LOCK", "/run/autoblock.lock")
 LOTE = int(os.environ.get("AUTOBLOCK_LOTE", "50"))
+NODE = os.environ.get("AUTOBLOCK_NODE", socket.gethostname())       # identifica o no (ativo-ativo)
+CLAIM_TTL_MIN = int(os.environ.get("AUTOBLOCK_CLAIM_TTL_MIN", "10"))  # pedido preso em "processando" volta a "pendente"
+MAX_TENTATIVAS = int(os.environ.get("AUTOBLOCK_MAX_TENTATIVAS", "3"))
 TAGS = [t.strip() for t in os.environ.get("AUTOBLOCK_TAGS", "autoblock,siem").split(",") if t.strip()]
 # ----------------------------------------------
 
@@ -103,27 +109,56 @@ def motivo_recusa(ip_txt, allowlist):
     return None
 
 
-def pendentes(es):
-    q = {
-        "size": LOTE,
-        "seq_no_primary_term": True,
-        "sort": [{"@timestamp": "asc"}],
-        "query": {"term": {"status": "pendente"}},
-    }
+def buscar(es, query):
+    q = {"size": LOTE, "seq_no_primary_term": True, "sort": [{"@timestamp": "asc"}], "query": query}
     r = es.post(f"{ES_URL}/{ES_INDEX}/_search", data=json.dumps(q), timeout=30)
     r.raise_for_status()
     return r.json()["hits"]["hits"]
 
 
+def pendentes(es):
+    return buscar(es, {"term": {"status": "pendente"}})
+
+
 def atualizar(es, hit, campos):
-    """Atualizacao otimista (if_seq_no) para nunca processar o mesmo pedido duas vezes."""
+    """Atualizacao otimista (if_seq_no). Devolve o hit com o novo seq_no, ou None se outro no alterou antes."""
     url = (f"{ES_URL}/{ES_INDEX}/_update/{hit['_id']}"
            f"?if_seq_no={hit['_seq_no']}&if_primary_term={hit['_primary_term']}&refresh=true")
     r = es.post(url, data=json.dumps({"doc": campos}), timeout=30)
     if r.status_code == 409:
-        log.warning("pedido %s alterado por outro processo; ignorado", hit["_id"])
-        return
+        log.info("pedido %s alterado por outro no; ignorado", hit["_id"])
+        return None
     r.raise_for_status()
+    j = r.json()
+    novo = dict(hit, _seq_no=j["_seq_no"], _primary_term=j["_primary_term"])
+    novo["_source"] = dict(hit.get("_source", {}), **campos)
+    return novo
+
+
+def reivindicar(es, hits):
+    """Claim: so o no que conseguir mover o pedido para "processando" chama a API Akamai."""
+    meus = []
+    for h in hits:
+        c = atualizar(es, h, {"status": "processando", "processando_por": NODE, "processando_em": iso(agora())})
+        if c:
+            meus.append(c)
+    return meus
+
+
+def liberar_presos(es):
+    """Pedidos parados em "processando" (no caiu no meio do ciclo) voltam para a fila ou viram erro."""
+    limite = iso(agora() - datetime.timedelta(minutes=CLAIM_TTL_MIN))
+    presos = buscar(es, {"bool": {"filter": [
+        {"term": {"status": "processando"}}, {"range": {"processando_em": {"lt": limite}}}]}})
+    for h in presos:
+        n = int(h["_source"].get("tentativas", 0)) + 1
+        if n >= MAX_TENTATIVAS:
+            campos = {"status": "erro", "tentativas": n, "erro": f"preso em processando ({n} tentativas)",
+                      "processado_em": iso(agora())}
+        else:
+            campos = {"status": "pendente", "tentativas": n}
+        if atualizar(es, h, campos):
+            log.warning("pedido %s preso (no %s); -> %s", h["_id"], h["_source"].get("processando_por"), campos["status"])
 
 
 def itens_atuais(ak, base):
@@ -161,6 +196,11 @@ def ativar(ak, base):
         r = ak.post(f"{base}/client-list/v1/lists/{LIST_ID}/activations", json={
             "action": "ACTIVATE", "network": rede,
             "comments": "Autoblock SIEM", "notificationRecipients": []}, timeout=60)
+        if r.status_code >= 300 and (r.status_code == 409 or any(
+                w in r.text.lower() for w in ("pending", "in progress", "already"))):
+            # outro no ativou ao mesmo tempo: a versao nova sera ativada no proximo ciclo
+            log.info("ativacao %s concorrente (HTTP %s); nova tentativa no proximo ciclo", rede, r.status_code)
+            continue
         if r.status_code >= 300:
             raise RuntimeError(f"ativacao {rede} HTTP {r.status_code}: {r.text[:300]}")
         ids.append(f"{rede}:{r.json().get('activationId')}")
@@ -179,7 +219,8 @@ def main():
     ak, base = akamai_session()
     allowlist = carregar_allowlist()
 
-    hits = pendentes(es)
+    liberar_presos(es)
+    hits = reivindicar(es, pendentes(es))
     if not hits:
         ativar(ak, base)  # garante a ativacao de alteracoes que ficaram pendentes
         return 0

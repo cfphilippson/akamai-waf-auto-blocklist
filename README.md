@@ -113,6 +113,14 @@ Comece com poucas regras e amplie depois de algumas semanas sem falso positivo.
 - **Monitorar:** crie uma regra de saúde para pedidos `pendente` há mais de 5 minutos ou com `status: erro`.
 - **Rollback:** reative a versão anterior da configuração de segurança (a nova só acrescenta a lista).
 
+## Alta disponibilidade (ativo-ativo)
+
+Rode o orquestrador em dois ou mais coletores, com a mesma configuração.
+Cada pedido é reivindicado (`pendente` → `processando`, update com `if_seq_no`)
+antes da chamada à API; só o nó que vence o claim processa o pedido. Ativação
+concorrente da lista é tratada como transitória e refeita no ciclo seguinte.
+Use uma API key do Elasticsearch por nó, para revogação e auditoria independentes.
+
 ## Segurança
 
 - Credenciais com privilégio mínimo: API client só com Client Lists; API key só com `read`/`write` no índice da fila.

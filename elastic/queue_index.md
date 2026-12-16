@@ -19,13 +19,34 @@ PUT soc-autoblock-queue
       "expira_em":     { "type": "date" },
       "processado_em": { "type": "date" },
       "ativacao_id":   { "type": "keyword" },
-      "erro":          { "type": "text" }
+      "erro":          { "type": "text" },
+      "processando_por": { "type": "keyword" },
+      "processando_em":  { "type": "date" },
+      "tentativas":      { "type": "integer" }
     }
   }
 }
 ```
 
-Ciclo de `status`: `pendente` → `bloqueado` | `recusado` | `erro`.
+Ciclo de `status`: `pendente` → `processando` → `bloqueado` | `recusado` | `erro`.
+
+`processando` é o claim do modo ativo-ativo: o nó que consegue mudar o pedido
+(update com `if_seq_no`) é o único que chama a API Akamai. Pedido parado em
+`processando` por mais de `AUTOBLOCK_CLAIM_TTL_MIN` (padrão 10 min) volta para
+`pendente`; após `AUTOBLOCK_MAX_TENTATIVAS` (padrão 3) vira `erro`.
+
+Índice já existente: adicione só os campos novos.
+
+```
+PUT soc-autoblock-queue/_mapping
+{
+  "properties": {
+    "processando_por": { "type": "keyword" },
+    "processando_em":  { "type": "date" },
+    "tentativas":      { "type": "integer" }
+  }
+}
+```
 
 ## API key do orquestrador (privilegio minimo)
 
