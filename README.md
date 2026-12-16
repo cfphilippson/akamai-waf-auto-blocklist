@@ -4,6 +4,25 @@ SOAR leve para bloquear automaticamente, no WAF Akamai, IPs maliciosos detectado
 Um alerta de alta confiança vira um bloqueio em cerca de 1 minuto, válido em todas as políticas de segurança,
 com expiração automática e trilha de auditoria completa.
 
+## Demonstração
+
+> Imagens e vídeos ilustrativos, com dados fictícios (IPs de documentação, RFC 5737).
+
+![Fluxo do autoblock com personagens](docs/media/fluxo_personagens.gif)
+
+Vídeos (1080×1080):
+
+- [Fluxo com personagens, narrado em PT-BR](docs/media/fluxo_personagens_narrado.mp4) (~65 s)
+- [Fluxo com personagens, sem áudio](docs/media/fluxo_personagens.mp4) (~39 s)
+- [Fluxo em diagrama](docs/media/fluxo_diagrama.mp4) (~30 s)
+
+| | |
+|---|---|
+| ![Visão geral](docs/media/print_1.png) | ![1 · O SIEM detecta o IP malicioso](docs/media/print_2.png) |
+| **Visão geral:** do alerta ao bloqueio em ~1 minuto | **1 · Detecção:** só regras de alta confiança disparam o Workflow |
+| ![2 · O Workflow enfileira o pedido](docs/media/print_3.png) | ![3 · O orquestrador aplica o bloqueio](docs/media/print_4.png) |
+| **2 · Workflow:** pedido gravado na fila, ID do documento = ID do alerta | **3 · Orquestrador:** valida, adiciona o IP à client list e ativa em Staging e Production |
+
 ## Arquitetura
 
 ```
