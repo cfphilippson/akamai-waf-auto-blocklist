@@ -6,6 +6,9 @@ Le pedidos pendentes na fila do Elasticsearch, adiciona os IPs em uma client lis
 do Akamai (API Client Lists, autenticacao EdgeGrid) com expiracao, ativa a lista
 nas redes configuradas e atualiza o status de cada pedido.
 
+Listas: o fluxo automatico usa sempre AUTOBLOCK_LIST_ID; no fluxo manual o analista
+pode escolher tambem as listas de AUTOBLOCK_LISTAS_MANUAIS (ID:dias, 0 = permanente).
+
 Acoes: acao=bloquear (padrao) adiciona o IP com expiracao (se o IP ja estiver
 na lista, renova a expiracao e marca o pedido como "renovado"); acao=desbloquear
 remove o IP da lista e marca os bloqueios anteriores como "removido".
@@ -50,8 +53,15 @@ ES_INDEX = os.environ.get("AUTOBLOCK_ES_INDEX", "soc-autoblock-queue")
 ES_KEY_FILE = os.environ.get("AUTOBLOCK_ES_KEY_FILE", os.path.join(BASE_DIR, ".es_api_key"))
 EDGERC = os.environ.get("AUTOBLOCK_EDGERC", os.path.join(BASE_DIR, ".edgerc"))
 EDGERC_SECTION = os.environ.get("AUTOBLOCK_EDGERC_SECTION", "default")
-LIST_ID = os.environ["AUTOBLOCK_LIST_ID"]                    # ex.: 123456_AUTOBLOCK
+LIST_ID = os.environ["AUTOBLOCK_LIST_ID"]                    # lista padrao (unica do fluxo automatico)
 EXPIRA_DIAS = int(os.environ.get("AUTOBLOCK_EXPIRA_DIAS", "7"))
+# Listas extras que o analista pode escolher no fluxo MANUAL: "ID:dias,ID:dias" (dias 0 = permanente).
+# So entram listas usadas em Deny nas politicas; qualquer outra lista pedida e recusada.
+LISTAS = {LIST_ID: EXPIRA_DIAS}
+for _item in os.environ.get("AUTOBLOCK_LISTAS_MANUAIS", "").split(","):
+    if _item.strip():
+        _lid, _, _dias = _item.strip().partition(":")
+        LISTAS.setdefault(_lid.strip(), int(_dias or "0"))
 REDES = [r.strip().upper() for r in os.environ.get("AUTOBLOCK_REDES", "STAGING").split(",") if r.strip()]
 ALLOWLIST_FILE = os.environ.get("AUTOBLOCK_ALLOWLIST", os.path.join(BASE_DIR, "allowlist.txt"))
 LOG_FILE = os.environ.get("AUTOBLOCK_LOG", "/var/log/autoblock.log")
@@ -165,45 +175,48 @@ def liberar_presos(es):
             log.warning("pedido %s preso (no %s); -> %s", h["_id"], h["_source"].get("processando_por"), campos["status"])
 
 
-def itens_atuais(ak, base):
-    r = ak.get(f"{base}/client-list/v1/lists/{LIST_ID}/items", timeout=30)
+def itens_atuais(ak, base, lid):
+    r = ak.get(f"{base}/client-list/v1/lists/{lid}/items", timeout=30)
     r.raise_for_status()
     j = r.json()
     itens = j if isinstance(j, list) else j.get("content", j.get("items", []))
     return {i.get("value"): i for i in itens}
 
 
-def adicionar(ak, base, ips, expira):
-    corpo = {"append": [
-        {"value": ip, "description": desc, "expirationDate": iso(expira), "tags": TAGS}
-        for ip, desc in ips
-    ]}
-    r = ak.post(f"{base}/client-list/v1/lists/{LIST_ID}/items", json=corpo, timeout=60)
+def _item(ip, desc, expira):
+    it = {"value": ip, "description": desc, "tags": TAGS}
+    if expira:
+        it["expirationDate"] = iso(expira)
+    return it
+
+
+def _itens_post(ak, base, lid, corpo, oper):
+    corpo = {"append": [], "update": [], "delete": [], **corpo}
+    r = ak.post(f"{base}/client-list/v1/lists/{lid}/items", json=corpo, timeout=60)
     if r.status_code >= 300:
-        raise RuntimeError(f"append HTTP {r.status_code}: {r.text[:300]}")
+        raise RuntimeError(f"{oper} {lid} HTTP {r.status_code}: {r.text[:300]}")
 
 
-def renovar(ak, base, ips, expira):
+def adicionar(ak, base, lid, ips, expira):
+    _itens_post(ak, base, lid, {"append": [_item(ip, d, expira) for ip, d in ips]}, "append")
+
+
+def renovar(ak, base, lid, ips, expira):
     """IP ja bloqueado e atacante ainda ativo: estende a expiracao (janela deslizante)."""
-    corpo = {"append": [], "delete": [], "update": [
-        {"value": ip, "description": desc, "expirationDate": iso(expira), "tags": TAGS}
-        for ip, desc in ips
-    ]}
-    r = ak.post(f"{base}/client-list/v1/lists/{LIST_ID}/items", json=corpo, timeout=60)
-    if r.status_code >= 300:
-        raise RuntimeError(f"update HTTP {r.status_code}: {r.text[:300]}")
+    _itens_post(ak, base, lid, {"update": [_item(ip, d, expira) for ip, d in ips]}, "update")
 
 
-def remover(ak, base, ips):
-    corpo = {"append": [], "update": [], "delete": [{"value": ip} for ip in ips]}
-    r = ak.post(f"{base}/client-list/v1/lists/{LIST_ID}/items", json=corpo, timeout=60)
-    if r.status_code >= 300:
-        raise RuntimeError(f"delete HTTP {r.status_code}: {r.text[:300]}")
+def remover(ak, base, lid, ips):
+    _itens_post(ak, base, lid, {"delete": [{"value": ip} for ip in ips]}, "delete")
 
 
-def marcar_removidos(es, ips, quando, pedido_id):
-    """Pedidos 'bloqueado'/'renovado' anteriores desses IPs passam a 'removido' (historico preservado)."""
-    q = {"query": {"bool": {"filter": [{"terms": {"status": ["bloqueado", "renovado"]}}, {"terms": {"ip": list(ips)}}]}},
+def marcar_removidos(es, lid, ips, quando, pedido_id):
+    """Pedidos 'bloqueado'/'renovado' anteriores desses IPs nessa lista passam a 'removido' (historico preservado)."""
+    da_lista = [{"term": {"lista_id": lid}}]
+    if lid == LIST_ID:  # pedidos antigos, sem lista_id, sao da lista padrao
+        da_lista.append({"bool": {"must_not": {"exists": {"field": "lista_id"}}}})
+    q = {"query": {"bool": {"filter": [{"terms": {"status": ["bloqueado", "renovado"]}}, {"terms": {"ip": list(ips)}},
+                                       {"bool": {"should": da_lista, "minimum_should_match": 1}}]}},
          "script": {"lang": "painless",
                     "source": "ctx._source.status='removido'; ctx._source.removido_em=params.q; ctx._source.removido_por_pedido=params.p",
                     "params": {"q": quando, "p": pedido_id}}}
@@ -212,9 +225,9 @@ def marcar_removidos(es, ips, quando, pedido_id):
         log.warning("falha ao marcar removidos: HTTP %s %s", r.status_code, r.text[:200])
 
 
-def ativar(ak, base):
+def ativar(ak, base, lid):
     """Ativa a lista nas redes configuradas quando ha versao nova e nenhuma ativacao em andamento."""
-    info = ak.get(f"{base}/client-list/v1/lists/{LIST_ID}", timeout=30).json()
+    info = ak.get(f"{base}/client-list/v1/lists/{lid}", timeout=30).json()
     versao = info.get("version")
     ids = []
     for rede in REDES:
@@ -222,11 +235,11 @@ def ativar(ak, base):
         ativa = info.get(f"{pref}ActiveVersion")
         status = str(info.get(f"{pref}ActivationStatus", ""))
         if "PENDING" in status:
-            log.info("ativacao %s ja em andamento; nova tentativa no proximo ciclo", rede)
+            log.info("ativacao %s %s ja em andamento; nova tentativa no proximo ciclo", lid, rede)
             continue
         if ativa == versao and status == "ACTIVE":
             continue
-        r = ak.post(f"{base}/client-list/v1/lists/{LIST_ID}/activations", json={
+        r = ak.post(f"{base}/client-list/v1/lists/{lid}/activations", json={
             "action": "ACTIVATE", "network": rede,
             "comments": "Autoblock SIEM", "notificationRecipients": []}, timeout=60)
         if r.status_code >= 300 and (r.status_code == 409 or any(
@@ -237,8 +250,102 @@ def ativar(ak, base):
         if r.status_code >= 300:
             raise RuntimeError(f"ativacao {rede} HTTP {r.status_code}: {r.text[:300]}")
         ids.append(f"{rede}:{r.json().get('activationId')}")
-        log.info("ativacao %s enviada (versao %s)", rede, versao)
+        log.info("ativacao %s %s enviada (versao %s)", lid, rede, versao)
     return ",".join(ids)
+
+
+def lista_do_pedido(src):
+    """Fluxo automatico: sempre a lista padrao. Manual: a lista pedida, se estiver liberada."""
+    if str(src.get("origem", "alerta")).lower() != "manual":
+        return LIST_ID, None
+    lid = str(src.get("lista_id") or LIST_ID).strip()
+    if lid not in LISTAS:
+        return None, f"lista nao permitida para o fluxo manual: {lid}"
+    return lid, None
+
+
+def processar_lista(es, ak, base, lid, pedidos, allowlist):
+    """Processa os pedidos de UMA client list. Devolve 0 (ok) ou 1 (falha no lote)."""
+    dias = LISTAS[lid]
+    expira = agora() + datetime.timedelta(days=dias) if dias else None   # None = permanente
+    existentes = itens_atuais(ak, base, lid)
+    novos, aceitos = {}, []          # bloqueio
+    renovar_ips, renovados = {}, []  # IP ja na lista: renova expiracao (lista temporaria)
+    ja_estavam = []                  # IP ja na lista permanente: nada a fazer na Akamai
+    a_remover, remocoes = set(), []  # desbloqueio
+
+    for h in pedidos:
+        src = h["_source"]
+        ip = str(src.get("ip", "")).strip()
+        acao = str(src.get("acao", "bloquear")).lower()
+
+        if acao == "desbloquear":
+            try:
+                ipaddress.ip_address(ip)
+            except ValueError:
+                atualizar(es, h, {"status": "recusado", "erro": "IP invalido", "lista_id": lid, "processado_em": iso(agora())})
+                continue
+            if ip not in existentes:
+                atualizar(es, h, {"status": "recusado", "erro": "IP nao esta na lista", "lista_id": lid,
+                                  "processado_em": iso(agora())})
+                log.info("desbloqueio %s recusado: %s nao esta em %s", h["_id"], ip, lid)
+                continue
+            a_remover.add(ip)
+            remocoes.append((h, ip))
+            continue
+
+        recusa = motivo_recusa(ip, allowlist)
+        if recusa:
+            atualizar(es, h, {"status": "recusado", "erro": recusa, "lista_id": lid, "processado_em": iso(agora())})
+            log.warning("pedido %s recusado: %s (%s)", h["_id"], ip, recusa)
+            continue
+        desc = f"{src.get('regra', 'SIEM')} | alerta {src.get('alerta_id', '-')}"[:250]
+        if ip in existentes:
+            if expira:
+                renovar_ips[ip] = desc
+                renovados.append((h, ip))
+            else:
+                ja_estavam.append((h, ip))
+            continue
+        if ip not in novos:
+            novos[ip] = desc
+        aceitos.append((h, ip))
+
+    # bloqueio e desbloqueio do mesmo IP no mesmo lote: prevalece o desbloqueio (pedido humano)
+    for ip in a_remover:
+        novos.pop(ip, None)
+        renovar_ips.pop(ip, None)
+    renovados = [(h, ip) for h, ip in renovados if ip not in a_remover]
+    ja_estavam = [(h, ip) for h, ip in ja_estavam if ip not in a_remover]
+
+    try:
+        if novos:
+            adicionar(ak, base, lid, list(novos.items()), expira)
+            log.info("IPs adicionados em %s: %s", lid, ", ".join(novos))
+        if renovar_ips:
+            renovar(ak, base, lid, list(renovar_ips.items()), expira)
+            log.info("IPs renovados em %s: %s", lid, ", ".join(renovar_ips))
+        if a_remover:
+            remover(ak, base, lid, a_remover)
+            log.info("IPs removidos de %s: %s", lid, ", ".join(sorted(a_remover)))
+        ativacao = ativar(ak, base, lid)
+        quando = iso(agora())
+        base_campos = {"lista_id": lid, "ativacao_id": ativacao, "processado_em": quando}
+        validade = {"expira_em": iso(expira)} if expira else {"permanente": True}
+        for h, _ip in aceitos + ja_estavam:
+            atualizar(es, h, {"status": "bloqueado", **validade, **base_campos})
+        for h, _ip in renovados:
+            atualizar(es, h, {"status": "renovado", **validade, **base_campos})
+        if remocoes:
+            marcar_removidos(es, lid, a_remover, quando, remocoes[0][0]["_id"])
+            for h, _ip in remocoes:
+                atualizar(es, h, {"status": "desbloqueado", **base_campos})
+    except Exception as e:  # noqa: BLE001
+        log.error("falha no lote da lista %s: %s", lid, e)
+        for h, _ip in aceitos + renovados + ja_estavam + remocoes:
+            atualizar(es, h, {"status": "erro", "erro": str(e)[:500], "lista_id": lid, "processado_em": iso(agora())})
+        return 1
+    return 0
 
 
 def main():
@@ -255,86 +362,23 @@ def main():
     liberar_presos(es)
     hits = reivindicar(es, pendentes(es))
     if not hits:
-        ativar(ak, base)  # garante a ativacao de alteracoes que ficaram pendentes
+        for lid in LISTAS:
+            ativar(ak, base, lid)  # garante a ativacao de alteracoes que ficaram pendentes
         return 0
 
-    expira = agora() + datetime.timedelta(days=EXPIRA_DIAS)
-    existentes = itens_atuais(ak, base)
-    novos, aceitos = {}, []          # bloqueio
-    renovar_ips, renovados = {}, []  # IP ja na lista: renova expiracao
-    a_remover, remocoes = set(), []  # desbloqueio
-
+    por_lista = {}
     for h in hits:
-        src = h["_source"]
-        ip = str(src.get("ip", "")).strip()
-        acao = str(src.get("acao", "bloquear")).lower()
-
-        if acao == "desbloquear":
-            try:
-                ipaddress.ip_address(ip)
-            except ValueError:
-                atualizar(es, h, {"status": "recusado", "erro": "IP invalido", "processado_em": iso(agora())})
-                continue
-            if ip not in existentes:
-                atualizar(es, h, {"status": "recusado", "erro": "IP nao esta na lista de bloqueio",
-                                  "processado_em": iso(agora())})
-                log.info("desbloqueio %s recusado: %s nao esta na lista", h["_id"], ip)
-                continue
-            a_remover.add(ip)
-            remocoes.append((h, ip))
-            continue
-
-        recusa = motivo_recusa(ip, allowlist)
+        lid, recusa = lista_do_pedido(h["_source"])
         if recusa:
             atualizar(es, h, {"status": "recusado", "erro": recusa, "processado_em": iso(agora())})
-            log.warning("pedido %s recusado: %s (%s)", h["_id"], ip, recusa)
+            log.warning("pedido %s recusado: %s", h["_id"], recusa)
             continue
-        desc = f"{src.get('regra', 'SIEM')} | alerta {src.get('alerta_id', '-')}"[:250]
-        if ip in existentes:
-            renovar_ips[ip] = desc
-            renovados.append((h, ip))
-            continue
-        if ip not in novos:
-            novos[ip] = desc
-        aceitos.append((h, ip))
+        por_lista.setdefault(lid, []).append(h)
 
-    # bloqueio e desbloqueio do mesmo IP no mesmo lote: prevalece o desbloqueio (pedido humano)
-    for ip in a_remover:
-        novos.pop(ip, None)
-        renovar_ips.pop(ip, None)
-    renovados = [(h, ip) for h, ip in renovados if ip not in a_remover]
-
-    try:
-        if novos:
-            adicionar(ak, base, list(novos.items()), expira)
-            log.info("IPs adicionados: %s", ", ".join(novos))
-        if renovar_ips:
-            renovar(ak, base, list(renovar_ips.items()), expira)
-            log.info("IPs renovados: %s", ", ".join(renovar_ips))
-        if a_remover:
-            remover(ak, base, a_remover)
-            log.info("IPs removidos: %s", ", ".join(sorted(a_remover)))
-        ativacao = ativar(ak, base)
-        quando = iso(agora())
-        for h, _ip in aceitos:
-            atualizar(es, h, {
-                "status": "bloqueado", "lista_id": LIST_ID, "expira_em": iso(expira),
-                "ativacao_id": ativacao, "processado_em": quando})
-        for h, _ip in renovados:
-            atualizar(es, h, {
-                "status": "renovado", "lista_id": LIST_ID, "expira_em": iso(expira),
-                "ativacao_id": ativacao, "processado_em": quando})
-        if remocoes:
-            marcar_removidos(es, a_remover, quando, remocoes[0][0]["_id"])
-            for h, _ip in remocoes:
-                atualizar(es, h, {"status": "desbloqueado", "lista_id": LIST_ID,
-                                  "ativacao_id": ativacao, "processado_em": quando})
-    except Exception as e:  # noqa: BLE001
-        log.error("falha no lote: %s", e)
-        for h, _ip in aceitos + renovados + remocoes:
-            atualizar(es, h, {"status": "erro", "erro": str(e)[:500], "processado_em": iso(agora())})
-        return 1
-    return 0
+    rc = 0
+    for lid, pedidos in por_lista.items():
+        rc |= processar_lista(es, ak, base, lid, pedidos, allowlist)
+    return rc
 
 
 if __name__ == "__main__":

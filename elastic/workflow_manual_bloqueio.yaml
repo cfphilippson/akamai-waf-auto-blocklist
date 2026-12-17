@@ -9,6 +9,11 @@ triggers:
         ips: { type: array, items: { type: string }, minItems: 1, maxItems: 50, description: "IPs a bloquear (um por item)" }
         justificativa: { type: string, description: "Motivo do bloqueio" }
         chamado: { type: string, description: "Chamado relacionado (opcional)" }
+        lista:
+          type: string
+          enum: ["123456_AUTOBLOCK", "654321_BLACKLISTIP"]
+          default: "123456_AUTOBLOCK"
+          description: "Client list: 123456_AUTOBLOCK = lista do autoblock (temporaria) | 654321_BLACKLISTIP = blacklist (permanente)"
       required: [ips, justificativa]
 steps:
   - name: enfileirar_manuais
@@ -26,6 +31,7 @@ steps:
             ip: "{{ foreach.item | strip }}"
             regra: "[MANUAL] {{ inputs.justificativa }}"
             alerta_id: "{{ inputs.chamado | default: 'manual' }}"
+            lista_id: "{{ inputs.lista | default: '123456_AUTOBLOCK' }}"
             origem: manual
             solicitante: "{{ execution.executedBy }}"
             status: pendente

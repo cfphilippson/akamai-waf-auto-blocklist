@@ -27,7 +27,8 @@ PUT soc-autoblock-queue
       "acao":            { "type": "keyword" },
       "removido_em":     { "type": "date" },
       "removido_por_pedido": { "type": "keyword" },
-      "solicitante":     { "type": "keyword" }
+      "solicitante":     { "type": "keyword" },
+      "permanente":      { "type": "boolean" }
     }
   }
 }

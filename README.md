@@ -117,6 +117,11 @@ Comece com poucas regras e amplie depois de algumas semanas sem falso positivo.
 
 ## Bloqueio e desbloqueio manual
 
+O fluxo automático usa sempre a lista padrão (`AUTOBLOCK_LIST_ID`). No manual, o analista
+escolhe entre a lista padrão (temporária) e as listas de `AUTOBLOCK_LISTAS_MANUAIS`
+(ex.: uma blacklist permanente). Pedido para lista fora dessa relação é recusado: uma
+client list usada como allowlist liberaria o IP em vez de bloquear.
+
 Além dos alertas, o time pode bloquear ou desbloquear IPs por um agente no Kibana
 (Agent Builder) que conduz o pedido passo a passo e pede confirmação antes de executar.
 O acompanhamento é feito no dashboard [`elastic/dashboard`](elastic/dashboard/README.md).
