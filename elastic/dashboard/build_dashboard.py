@@ -50,7 +50,7 @@ def metric(title, where, agg, sub, color, x, w):
                 {"x": x, "y": 9, "w": w, "h": 7}, hide=True)
 
 
-def build(kibana):
+def build(kibana, blacklist="654321_BLACKLISTIP"):
     p = []
     li, mi = uid(), uid()
     link = lambda label, path, o: {"id": uid(), "label": label, "order": o, "type": "externalLink",
@@ -70,7 +70,7 @@ def build(kibana):
                   "id": "", "title": "Como funciona", "description": "", "type": "markdown",
                   "params": {"fontSize": 12, "openLinksInNewTab": False, "markdown": md}, "uiState": {},
                   "data": {"aggs": [], "searchSource": {"query": {"query": "", "language": "kuery"}, "filter": []}}}}})
-    p.append(metric("Bloqueados agora", 'status IN ("bloqueado", "renovado") AND expira_em > NOW()', "COUNT_DISTINCT(ip)",
+    p.append(metric("Bloqueados agora", 'status IN ("bloqueado", "renovado") AND (expira_em > NOW() OR permanente == true)', "COUNT_DISTINCT(ip)",
                     "IPs bloqueados no WAF agora", "#54B399", 0, 10))
     p.append(metric("Na fila", 'status IN ("pendente","processando")', "COUNT(*)", "pedidos aguardando (~1 min)", "#D6BF57", 10, 10))
     p.append(metric("Desbloqueados", 'status == "desbloqueado"', "COUNT_DISTINCT(ip)", "IPs retirados da blocklist", "#6092C0", 20, 10))
@@ -88,22 +88,24 @@ def build(kibana):
                              "preferredSeriesType": "bar_horizontal",
                              "tickLabelsVisibilitySettings": {"x": True, "yLeft": True, "yRight": True}, "valueLabels": "show"},
                   {"x": 0, "y": 16, "w": 48, "h": 11}))
+    BLACKLIST = blacklist
     qt = f'''FROM {IDX}
 | SORT @timestamp DESC
 | EVAL Horario = DATE_FORMAT("dd/MM HH:mm", @timestamp),
+       Lista = CASE(lista_id == "{BLACKLIST}", "⛓️ Blacklist (permanente)", "🛡️ Autoblock (7 dias)"),
        Acao = CASE(acao == "desbloquear", "↩️ desbloqueio", "⛔ bloqueio"),
-       Status = CASE(status IN ("bloqueado", "renovado") AND expira_em <= NOW(), "⏱️ expirado", status == "bloqueado", "🟢 bloqueado", status == "renovado", "🔁 renovado", status == "desbloqueado", "🔵 desbloqueado", status == "removido", "⚫ removido", status == "pendente", "🟡 na fila", status == "processando", "🟡 processando", status == "recusado", "⚪ recusado", status == "erro", "🔴 erro", status),
+       Status = CASE(status IN ("bloqueado", "renovado") AND expira_em <= NOW() AND permanente IS NULL, "⏱️ expirado", status == "bloqueado", "🟢 bloqueado", status == "renovado", "🔁 renovado", status == "desbloqueado", "🔵 desbloqueado", status == "removido", "⚫ removido", status == "pendente", "🟡 na fila", status == "processando", "🟡 processando", status == "recusado", "⚪ recusado", status == "erro", "🔴 erro", status),
        Origem = CASE(COALESCE(origem, "alerta") == "manual", CONCAT("👤 ", COALESCE(MV_FIRST(SPLIT(solicitante, "@")), "analista")), "🤖 alerta"),
        IP = TO_STRING(ip),
-       Expira = CASE(status IN ("bloqueado", "renovado") AND expira_em > NOW(), DATE_FORMAT("dd/MM HH:mm", expira_em), "—"),
+       Expira = CASE(status IN ("bloqueado", "renovado") AND permanente == true, "permanente", status IN ("bloqueado", "renovado") AND expira_em > NOW(), DATE_FORMAT("dd/MM HH:mm", expira_em), "—"),
        Coletor = COALESCE(MV_FIRST(SPLIT(processando_por, ".")), "—"),
        Motivo = COALESCE(erro, REPLACE(regra, "^\\\\[(CORR|WAF|MANUAL|DESBLOQUEIO)\\\\] ", "")),
        Chamado = COALESCE(alerta_id, "—")
-| KEEP Horario, IP, Acao, Status, Origem, Expira, Motivo, Chamado, Coletor
+| KEEP Horario, IP, Lista, Acao, Status, Origem, Expira, Motivo, Chamado, Coletor
 | LIMIT 200'''
-    cols = [txt("Horario", "Quando"), txt("IP", "IP"), txt("Acao", "Ação"), txt("Status", "Status"), txt("Origem", "Quem pediu"),
+    cols = [txt("Horario", "Quando"), txt("IP", "IP"), txt("Lista", "Lista"), txt("Acao", "Ação"), txt("Status", "Status"), txt("Origem", "Quem pediu"),
             txt("Expira", "Bloqueado até"), txt("Motivo", "Motivo / regra"), txt("Chamado", "Alerta / chamado"), txt("Coletor", "Coletor")]
-    W = {"Horario": 110, "IP": 140, "Acao": 130, "Status": 140, "Origem": 170, "Expira": 120, "Chamado": 150, "Coletor": 120}
+    W = {"Horario": 110, "IP": 140, "Lista": 170, "Acao": 130, "Status": 140, "Origem": 170, "Expira": 120, "Chamado": 150, "Coletor": 120}
     p.append(lens("Últimos pedidos (bloqueios e desbloqueios)", "lnsDatatable", qt, cols,
                   lambda L: {"layerId": L, "layerType": "data", "rowHeight": "single",
                              "columns": [{"columnId": c["columnId"], "isMetric": False, "isTransposed": False,
@@ -120,6 +122,7 @@ def build(kibana):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
+    ap.add_argument("--blacklist-id", default="654321_BLACKLISTIP", help="ID da client list permanente (fluxo manual)")
     ap.add_argument("--kibana-url", default="https://<seu-kibana>", help="URL base do Kibana (usada nos links do painel Ações)")
     a = ap.parse_args()
-    print(json.dumps(build(a.kibana_url.rstrip("/")), ensure_ascii=False))
+    print(json.dumps(build(a.kibana_url.rstrip("/"), a.blacklist_id), ensure_ascii=False))
