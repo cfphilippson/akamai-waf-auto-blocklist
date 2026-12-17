@@ -10,6 +10,8 @@ com expiração automática e trilha de auditoria completa.
 
 ![Fluxo do autoblock com personagens](docs/media/fluxo_personagens.gif)
 
+![Bloqueio e desbloqueio: automático e manual](docs/media/fluxo_bloqueio_desbloqueio.png)
+
 Vídeos (1080×1080):
 
 - [Fluxo com personagens, narrado em PT-BR](docs/media/fluxo_personagens_narrado.mp4) (~65 s)
@@ -117,6 +119,7 @@ Comece com poucas regras e amplie depois de algumas semanas sem falso positivo.
 
 Além dos alertas, o time pode bloquear ou desbloquear IPs por um agente no Kibana
 (Agent Builder) que conduz o pedido passo a passo e pede confirmação antes de executar.
+O acompanhamento é feito no dashboard [`elastic/dashboard`](elastic/dashboard/README.md).
 Ver [`elastic/agent/README.md`](elastic/agent/README.md) e os workflows
 `elastic/workflow_manual_bloqueio.yaml` e `elastic/workflow_manual_desbloqueio.yaml`.
 

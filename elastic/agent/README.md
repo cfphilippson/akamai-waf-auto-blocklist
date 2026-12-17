@@ -25,3 +25,25 @@ Um novo alerta de alta confiança volta a bloquear o IP.
 
 > Implante o orquestrador com suporte a `acao` **antes** de habilitar o workflow de
 > desbloqueio: versões antigas tratariam o pedido como bloqueio.
+
+## Instalação (Kibana Dev Tools)
+
+O console do Dev Tools chama a API do Kibana com o prefixo `kbn:`. Crie primeiro os
+workflows (`../workflow_manual_bloqueio.yaml` e `../workflow_manual_desbloqueio.yaml`),
+depois cada ferramenta de [`tools.json`](tools.json) e por fim o agente de
+[`agent.json`](agent.json):
+
+```
+POST kbn:/api/agent_builder/tools
+{ ...um item de tools.json... }
+
+POST kbn:/api/agent_builder/agents
+{ ...conteúdo de agent.json... }
+```
+
+`confirmation.askUser: always` faz o Kibana pedir **Allow** antes de cada bloqueio ou desbloqueio.
+O login de quem executa fica gravado no campo `solicitante` do pedido (`execution.executedBy`).
+
+> Modelo: o agente usa o conector de IA padrão do space. Modelos muito leves podem
+> "narrar" em vez de agir; as instruções foram escritas para evitar isso, mas um
+> modelo de porte médio deixa o fluxo mais estável.

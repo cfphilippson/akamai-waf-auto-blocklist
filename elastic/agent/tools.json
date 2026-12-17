@@ -1,0 +1,48 @@
+[
+  {
+    "id": "soc.bloquear_ips_waf",
+    "type": "workflow",
+    "tags": [
+      "soc",
+      "waf",
+      "autoblock"
+    ],
+    "description": "Bloqueia um ou mais IPs no WAF Akamai (Staging e Production) por 7 dias, enfileirando o pedido na soc-autoblock-queue. Use quando o usuário pedir para bloquear IP(s) no WAF/Akamai. Parâmetros: ips (lista de IPs), justificativa (motivo, obrigatório), chamado (opcional). IPs privados, reservados ou da allowlist são recusados automaticamente pelo orquestrador.",
+    "configuration": {
+      "workflow_id": "soc-bloqueio-manual-de-ips-no-waf-akamai"
+    },
+    "confirmation": {
+      "askUser": "always"
+    }
+  },
+  {
+    "id": "soc.desbloquear_ips_waf",
+    "type": "workflow",
+    "tags": [
+      "soc",
+      "waf",
+      "autoblock"
+    ],
+    "description": "Remove um ou mais IPs da blocklist do WAF Akamai (Staging e Production), enfileirando pedidos de desbloqueio na soc-autoblock-queue. Use somente quando o usuário pedir para desbloquear/remover/liberar IP(s). Parâmetros: ips (lista), justificativa (obrigatória), chamado (opcional). IPs que não estão na blocklist são recusados.",
+    "configuration": {
+      "workflow_id": "soc-desbloqueio-manual-de-ips-no-waf-akamai"
+    },
+    "confirmation": {
+      "askUser": "always"
+    }
+  },
+  {
+    "id": "soc.status_bloqueios_waf",
+    "type": "esql",
+    "tags": [
+      "soc",
+      "waf",
+      "autoblock"
+    ],
+    "description": "Lista os 30 pedidos mais recentes da fila do WAF Akamai (soc-autoblock-queue): horário (UTC), IP, ação (bloquear/desbloquear), origem, solicitante, status (pendente, processando, bloqueado, renovado, desbloqueado, removido, recusado, erro), motivo, regra/justificativa, chamado, expiração e data de remoção. Use para conferir o resultado de bloqueios e desbloqueios e para saber se um IP está bloqueado.",
+    "configuration": {
+      "query": "FROM soc-autoblock-queue\n| SORT @timestamp DESC\n| EVAL horario = DATE_FORMAT(\"dd/MM/yyyy HH:mm:ss\", @timestamp), ip_txt = TO_STRING(ip), origem = COALESCE(origem, \"alerta\"), acao = COALESCE(acao, \"bloquear\"), expira = DATE_FORMAT(\"dd/MM/yyyy HH:mm\", expira_em)\n| KEEP horario, ip_txt, acao, origem, solicitante, status, erro, regra, alerta_id, expira, removido_em, processando_por\n| LIMIT 30",
+      "params": {}
+    }
+  }
+]
