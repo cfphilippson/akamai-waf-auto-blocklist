@@ -113,6 +113,13 @@ Comece com poucas regras e amplie depois de algumas semanas sem falso positivo.
 - **Monitorar:** crie uma regra de saúde para pedidos `pendente` há mais de 5 minutos ou com `status: erro`.
 - **Rollback:** reative a versão anterior da configuração de segurança (a nova só acrescenta a lista).
 
+## Bloqueio e desbloqueio manual
+
+Além dos alertas, o time pode bloquear ou desbloquear IPs por um agente no Kibana
+(Agent Builder) que conduz o pedido passo a passo e pede confirmação antes de executar.
+Ver [`elastic/agent/README.md`](elastic/agent/README.md) e os workflows
+`elastic/workflow_manual_bloqueio.yaml` e `elastic/workflow_manual_desbloqueio.yaml`.
+
 ## Alta disponibilidade (ativo-ativo)
 
 Rode o orquestrador em dois ou mais coletores, com a mesma configuração.

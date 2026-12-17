@@ -1,0 +1,30 @@
+name: "[SOC] Bloqueio manual de IPs no WAF Akamai"
+description: "Grava os IPs informados na fila soc-autoblock-queue; o orquestrador valida (allowlist, IP público) e bloqueia no WAF por 7 dias."
+enabled: true
+tags: ["soc", "waf", "akamai", "autoblock", "manual"]
+triggers:
+  - type: manual
+    inputs:
+      properties:
+        ips: { type: array, items: { type: string }, minItems: 1, maxItems: 50, description: "IPs a bloquear (um por item)" }
+        justificativa: { type: string, description: "Motivo do bloqueio" }
+        chamado: { type: string, description: "Chamado relacionado (opcional)" }
+      required: [ips, justificativa]
+steps:
+  - name: enfileirar_manuais
+    type: foreach
+    foreach: "{{ inputs.ips | json }}"
+    steps:
+      - name: grava_pedido_manual
+        type: elasticsearch.index
+        with:
+          index: soc-autoblock-queue
+          id: "manual-{{ execution.id }}-{{ foreach.index }}"
+          op_type: create
+          document:
+            "@timestamp": "{{ execution.startedAt | date: '%Y-%m-%dT%H:%M:%S.%LZ' }}"
+            ip: "{{ foreach.item | strip }}"
+            regra: "[MANUAL] {{ inputs.justificativa }}"
+            alerta_id: "{{ inputs.chamado | default: 'manual' }}"
+            origem: manual
+            status: pendente

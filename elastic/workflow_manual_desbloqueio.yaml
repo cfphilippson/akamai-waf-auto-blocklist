@@ -1,0 +1,31 @@
+name: "[SOC] Desbloqueio manual de IPs no WAF Akamai"
+description: "Grava pedidos de remoção de IPs da blocklist na fila; o orquestrador remove da client list e ativa nas redes configuradas."
+enabled: true
+tags: ["soc", "waf", "akamai", "autoblock", "manual", "desbloqueio"]
+triggers:
+  - type: manual
+    inputs:
+      properties:
+        ips: { type: array, items: { type: string }, minItems: 1, maxItems: 50, description: "IPs a remover da blocklist (um por item)" }
+        justificativa: { type: string, description: "Motivo do desbloqueio" }
+        chamado: { type: string, description: "Chamado relacionado (opcional)" }
+      required: [ips, justificativa]
+steps:
+  - name: enfileirar_desbloqueios
+    type: foreach
+    foreach: "{{ inputs.ips | json }}"
+    steps:
+      - name: grava_pedido_desbloqueio
+        type: elasticsearch.index
+        with:
+          index: soc-autoblock-queue
+          id: "unblock-{{ execution.id }}-{{ foreach.index }}"
+          op_type: create
+          document:
+            "@timestamp": "{{ execution.startedAt | date: '%Y-%m-%dT%H:%M:%S.%LZ' }}"
+            ip: "{{ foreach.item | strip }}"
+            acao: desbloquear
+            regra: "[DESBLOQUEIO] {{ inputs.justificativa }}"
+            alerta_id: "{{ inputs.chamado | default: 'manual' }}"
+            origem: manual
+            status: pendente

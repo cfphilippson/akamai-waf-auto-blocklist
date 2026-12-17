@@ -6,6 +6,9 @@ Le pedidos pendentes na fila do Elasticsearch, adiciona os IPs em uma client lis
 do Akamai (API Client Lists, autenticacao EdgeGrid) com expiracao, ativa a lista
 nas redes configuradas e atualiza o status de cada pedido.
 
+Acoes: acao=bloquear (padrao) adiciona o IP com expiracao; acao=desbloquear
+remove o IP da lista e marca os bloqueios anteriores como "removido".
+
 Execucao: systemd timer a cada 1 minuto (ver ../systemd). Suporta ativo-ativo:
 cada pedido e reivindicado (pendente -> processando) com if_seq_no antes de
 chamar a API, entao so um no processa cada pedido.
@@ -179,6 +182,24 @@ def adicionar(ak, base, ips, expira):
         raise RuntimeError(f"append HTTP {r.status_code}: {r.text[:300]}")
 
 
+def remover(ak, base, ips):
+    corpo = {"append": [], "update": [], "delete": [{"value": ip} for ip in ips]}
+    r = ak.post(f"{base}/client-list/v1/lists/{LIST_ID}/items", json=corpo, timeout=60)
+    if r.status_code >= 300:
+        raise RuntimeError(f"delete HTTP {r.status_code}: {r.text[:300]}")
+
+
+def marcar_removidos(es, ips, quando, pedido_id):
+    """Pedidos 'bloqueado' anteriores desses IPs passam a 'removido' (historico preservado)."""
+    q = {"query": {"bool": {"filter": [{"term": {"status": "bloqueado"}}, {"terms": {"ip": list(ips)}}]}},
+         "script": {"lang": "painless",
+                    "source": "ctx._source.status='removido'; ctx._source.removido_em=params.q; ctx._source.removido_por_pedido=params.p",
+                    "params": {"q": quando, "p": pedido_id}}}
+    r = es.post(f"{ES_URL}/{ES_INDEX}/_update_by_query?conflicts=proceed&refresh=true", data=json.dumps(q), timeout=60)
+    if r.status_code >= 300:
+        log.warning("falha ao marcar removidos: HTTP %s %s", r.status_code, r.text[:200])
+
+
 def ativar(ak, base):
     """Ativa a lista nas redes configuradas quando ha versao nova e nenhuma ativacao em andamento."""
     info = ak.get(f"{base}/client-list/v1/lists/{LIST_ID}", timeout=30).json()
@@ -227,11 +248,29 @@ def main():
 
     expira = agora() + datetime.timedelta(days=EXPIRA_DIAS)
     existentes = itens_atuais(ak, base)
-    novos, aceitos = {}, []
+    novos, aceitos = {}, []          # bloqueio
+    a_remover, remocoes = set(), []  # desbloqueio
 
     for h in hits:
         src = h["_source"]
         ip = str(src.get("ip", "")).strip()
+        acao = str(src.get("acao", "bloquear")).lower()
+
+        if acao == "desbloquear":
+            try:
+                ipaddress.ip_address(ip)
+            except ValueError:
+                atualizar(es, h, {"status": "recusado", "erro": "IP invalido", "processado_em": iso(agora())})
+                continue
+            if ip not in existentes:
+                atualizar(es, h, {"status": "recusado", "erro": "IP nao esta na lista de bloqueio",
+                                  "processado_em": iso(agora())})
+                log.info("desbloqueio %s recusado: %s nao esta na lista", h["_id"], ip)
+                continue
+            a_remover.add(ip)
+            remocoes.append((h, ip))
+            continue
+
         recusa = motivo_recusa(ip, allowlist)
         if recusa:
             atualizar(es, h, {"status": "recusado", "erro": recusa, "processado_em": iso(agora())})
@@ -241,18 +280,31 @@ def main():
             novos[ip] = f"{src.get('regra', 'SIEM')} | alerta {src.get('alerta_id', '-')}"[:250]
         aceitos.append((h, ip))
 
+    # bloqueio e desbloqueio do mesmo IP no mesmo lote: prevalece o desbloqueio (pedido humano)
+    for ip in a_remover:
+        novos.pop(ip, None)
+
     try:
         if novos:
             adicionar(ak, base, list(novos.items()), expira)
             log.info("IPs adicionados: %s", ", ".join(novos))
+        if a_remover:
+            remover(ak, base, a_remover)
+            log.info("IPs removidos: %s", ", ".join(sorted(a_remover)))
         ativacao = ativar(ak, base)
+        quando = iso(agora())
         for h, _ip in aceitos:
             atualizar(es, h, {
                 "status": "bloqueado", "lista_id": LIST_ID, "expira_em": iso(expira),
-                "ativacao_id": ativacao, "processado_em": iso(agora())})
+                "ativacao_id": ativacao, "processado_em": quando})
+        if remocoes:
+            marcar_removidos(es, a_remover, quando, remocoes[0][0]["_id"])
+            for h, _ip in remocoes:
+                atualizar(es, h, {"status": "desbloqueado", "lista_id": LIST_ID,
+                                  "ativacao_id": ativacao, "processado_em": quando})
     except Exception as e:  # noqa: BLE001
         log.error("falha no lote: %s", e)
-        for h, _ip in aceitos:
+        for h, _ip in aceitos + remocoes:
             atualizar(es, h, {"status": "erro", "erro": str(e)[:500], "processado_em": iso(agora())})
         return 1
     return 0

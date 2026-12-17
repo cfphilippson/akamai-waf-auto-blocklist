@@ -22,13 +22,20 @@ PUT soc-autoblock-queue
       "erro":          { "type": "text" },
       "processando_por": { "type": "keyword" },
       "processando_em":  { "type": "date" },
-      "tentativas":      { "type": "integer" }
+      "tentativas":      { "type": "integer" },
+      "origem":          { "type": "keyword" },
+      "acao":            { "type": "keyword" },
+      "removido_em":     { "type": "date" },
+      "removido_por_pedido": { "type": "keyword" }
     }
   }
 }
 ```
 
-Ciclo de `status`: `pendente` → `processando` → `bloqueado` | `recusado` | `erro`.
+Ciclo de `status`: `pendente` → `processando` → `bloqueado` | `desbloqueado` | `recusado` | `erro`.
+
+`acao`: `bloquear` (padrão, quando ausente) ou `desbloquear`. Um desbloqueio bem-sucedido
+marca os pedidos `bloqueado` anteriores do mesmo IP como `removido`.
 
 `processando` é o claim do modo ativo-ativo: o nó que consegue mudar o pedido
 (update com `if_seq_no`) é o único que chama a API Akamai. Pedido parado em
@@ -43,7 +50,11 @@ PUT soc-autoblock-queue/_mapping
   "properties": {
     "processando_por": { "type": "keyword" },
     "processando_em":  { "type": "date" },
-    "tentativas":      { "type": "integer" }
+    "tentativas":      { "type": "integer" },
+    "origem":          { "type": "keyword" },
+    "acao":            { "type": "keyword" },
+    "removido_em":     { "type": "date" },
+    "removido_por_pedido": { "type": "keyword" }
   }
 }
 ```
