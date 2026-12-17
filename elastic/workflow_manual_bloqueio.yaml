@@ -27,4 +27,5 @@ steps:
             regra: "[MANUAL] {{ inputs.justificativa }}"
             alerta_id: "{{ inputs.chamado | default: 'manual' }}"
             origem: manual
+            solicitante: "{{ execution.executedBy }}"
             status: pendente

@@ -26,7 +26,8 @@ PUT soc-autoblock-queue
       "origem":          { "type": "keyword" },
       "acao":            { "type": "keyword" },
       "removido_em":     { "type": "date" },
-      "removido_por_pedido": { "type": "keyword" }
+      "removido_por_pedido": { "type": "keyword" },
+      "solicitante":     { "type": "keyword" }
     }
   }
 }
@@ -54,7 +55,8 @@ PUT soc-autoblock-queue/_mapping
     "origem":          { "type": "keyword" },
     "acao":            { "type": "keyword" },
     "removido_em":     { "type": "date" },
-    "removido_por_pedido": { "type": "keyword" }
+    "removido_por_pedido": { "type": "keyword" },
+    "solicitante":     { "type": "keyword" }
   }
 }
 ```
